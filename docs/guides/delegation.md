@@ -41,6 +41,12 @@ With `wait: true` Claude waits for the answer in the same call, up to 10 minutes
 
 None of them auto-approves an action it would have to ask about: headless, it is denied. Cursor's agent is not supported yet: its CLI installs only through a remote script, so the mod does not assume its flags.
 
+## OpenCode Go (subscription)
+
+With OpenCode signed in to an [OpenCode Go](https://opencode.ai) subscription (`opencode auth login` → OpenCode account), `opencode models` lists `opencode-go/…` models. The mod notices them and tells Claude to use one when it delegates to OpenCode, so the work comes out of the flat subscription and not out of pay-per-use models. A name you give that matches the same model both in OpenCode Zen (`opencode/…`) and in Go picks the Go one.
+
+Your OpenCode account can refuse some models. For example, a model hosted outside Europe and the United States is refused when your privacy settings allow only those regions. The delegation then fails, and the result file states OpenCode's reason. Claude picks another model, or you change the setting in the OpenCode console.
+
 ## Local models (Ollama, LM Studio, vLLM)
 
 Models that run on your PC or your private network can take delegated work too, through OpenCode, and the data never leaves your machine or network.

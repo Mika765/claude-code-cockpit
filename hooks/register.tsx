@@ -2053,8 +2053,9 @@ async function briefClaude($: EngineInterface) {
   if (installed.length === 0) {
     return
   }
+  const go = installed.includes('opencode') ? await goBrief($).catch(() => '') : ''
   await $.session
-    .append({ message: { type: 'user', content: [{ type: 'text', text: `${DELEGATE_TAG} ${delegateBrief(installed, await read($, delegateAuto))}${installed.includes('opencode') && (await read($, localA)).length > 0 ? ` ${localBrief(await read($, localA))}` : ''}` }] } })
+    .append({ message: { type: 'user', content: [{ type: 'text', text: `${DELEGATE_TAG} ${delegateBrief(installed, await read($, delegateAuto))}${go}${installed.includes('opencode') && (await read($, localA)).length > 0 ? ` ${localBrief(await read($, localA))}` : ''}` }] } })
     .catch(() => undefined)
 }
 
@@ -2153,20 +2154,7 @@ async function resolveModel($: EngineInterface, id: AgentId, exe: string, wanted
   }
   // the list is kept for the local providers it was read with: when local servers appear (or go)
   // it is read again, so a list fetched before they were found never hides them
-  const env = id === 'opencode' ? await opencodeEnv($) : undefined
-  const key = env?.OPENCODE_CONFIG_CONTENT ?? ''
-  let list = MODEL_LISTS_KEY[id] === key ? MODEL_LISTS[id] : undefined
-  if (list === undefined) {
-    const r = await $.process.run(await agentArgv($, exe, ['models']), { timeoutMs: 60_000, ...(env !== undefined ? { env } : {}) }).catch(() => undefined)
-    list = (r?.stdout ?? '')
-      .split(/\r?\n/)
-      .map(l => l.split('\t')[0]?.trim() ?? '')
-      .filter(l => l !== '' && !/\s/.test(l))
-    if (list.length > 0) {
-      MODEL_LISTS[id] = list
-      MODEL_LISTS_KEY[id] = key
-    }
-  }
+  const list = await agentModels($, id, exe)
   if (list.includes(wanted)) {
     return { model: wanted }
   }
@@ -2176,10 +2164,58 @@ async function resolveModel($: EngineInterface, id: AgentId, exe: string, wanted
   if (hits.length === 1) {
     return { model: hits[0] }
   }
+  // the same model from several providers (OpenCode Zen, pay per use, and OpenCode Go, a flat
+  // subscription): the subscription one, already paid for
+  const names = new Set(hits.map(m => m.slice(m.indexOf('/') + 1)))
+  const go = hits.filter(m => m.startsWith('opencode-go/'))
+  if (names.size === 1 && go.length === 1) {
+    return { model: go[0] }
+  }
   if (hits.length === 0) {
     return { error: `no ${AGENTS[id].label} model matches "${wanted}" (${list.length} known; \`${AGENTS[id].bin} models\` lists them)` }
   }
   return { error: `"${wanted}" matches ${hits.length} ${AGENTS[id].label} models, pick one exact id: ${hits.slice(0, 15).join(', ')}` }
+}
+
+// the agent's model ids (`<agent> models`), kept for the local providers they were read with:
+// when local servers appear (or go) the list is read again, so it never hides them
+async function agentModels($: EngineInterface, id: AgentId, exe: string): Promise<string[]> {
+  const env = id === 'opencode' ? await opencodeEnv($) : undefined
+  const key = env?.OPENCODE_CONFIG_CONTENT ?? ''
+  const kept = MODEL_LISTS_KEY[id] === key ? MODEL_LISTS[id] : undefined
+  if (kept !== undefined) {
+    return kept
+  }
+  const r = await $.process.run(await agentArgv($, exe, ['models']), { timeoutMs: 60_000, ...(env !== undefined ? { env } : {}) }).catch(() => undefined)
+  const list = (r?.stdout ?? '')
+    .split(/\r?\n/)
+    .map(l => l.split('\t')[0]?.trim() ?? '')
+    .filter(l => l !== '' && !/\s/.test(l))
+  if (list.length > 0) {
+    MODEL_LISTS[id] = list
+    MODEL_LISTS_KEY[id] = key
+  }
+  return list
+}
+
+// OpenCode signed in to OpenCode Go (a flat monthly subscription): Claude is told to pick its
+// models, so a delegation spends the subscription and not OpenCode's pay-per-use ones
+async function goBrief($: EngineInterface): Promise<string> {
+  const exe = await agentExe($, 'opencode')
+  if (exe === undefined) {
+    return ''
+  }
+  const go = (await agentModels($, 'opencode', exe)).filter(m => m.startsWith('opencode-go/') && !/-(free|contributor)$/.test(m))
+  if (go.length === 0) {
+    return ''
+  }
+  const eg = ['opencode-go/glm-5.4', 'opencode-go/kimi-k3.1-pro', 'opencode-go/qwen4-max'].filter(m => go.includes(m))
+  return (
+    ` OpenCode is signed in to OpenCode Go, a flat subscription: when you delegate to OpenCode, set model to one of its ` +
+    `opencode-go/ ids (${(eg.length > 0 ? eg : go.slice(0, 3)).join(', ')}; ${go.length} in all, \`opencode models\` lists them) ` +
+    'unless the person names another, so the work uses the subscription rather than pay-per-use models. ' +
+    'The account can refuse some (region or privacy settings): the error says why; then pick another.'
+  )
 }
 
 // write mode: a detached worktree of the repository at HEAD, or a new empty folder outside git
@@ -2203,16 +2239,27 @@ async function writeSpace($: EngineInterface, cwd: string, wtPath: string): Prom
   return { dir: cwd }
 }
 
+// why a run that exited with an error failed, when its JSON says (OpenCode's error event)
+function failedWhy(id: AgentId, out: string): string | undefined {
+  const e = delegateAnswer(id, out).error
+  return e === undefined || e === 'no answer in the output' ? undefined : e
+}
+
 // the answer and token count out of each CLI's JSON
 function delegateAnswer(id: AgentId, out: string): { text: string; tokens?: number; error?: string } {
   if (id === 'opencode') {
     const texts: string[] = []
     let tokens = 0
+    let failed = ''
     for (const line of out.split(/\r?\n/)) {
       try {
-        const ev = JSON.parse(line) as { type?: string; part?: { type?: string; text?: string; tokens?: { input?: number; output?: number } } }
+        const ev = JSON.parse(line) as { type?: string; part?: { type?: string; text?: string; tokens?: { input?: number; output?: number } }; error?: { name?: string; data?: { message?: string } } }
         if (ev.type === 'text' && typeof ev.part?.text === 'string') {
           texts.push(ev.part.text)
+        }
+        // a provider refusal (model not in the plan, region, quota) comes as one error event
+        if (ev.type === 'error') {
+          failed = String(ev.error?.data?.message ?? ev.error?.name ?? 'error').slice(0, 400)
         }
         tokens += (ev.part?.tokens?.input ?? 0) + (ev.part?.tokens?.output ?? 0)
       } catch {
@@ -2221,7 +2268,7 @@ function delegateAnswer(id: AgentId, out: string): { text: string; tokens?: numb
     }
     // the last text part is the final answer; earlier ones are thinking out loud between tools
     const text = texts.at(-1) ?? ''
-    return text.trim() === '' ? { text: '', error: 'no answer in the output' } : { text, tokens }
+    return text.trim() === '' ? { text: '', error: failed !== '' ? failed : 'no answer in the output' } : { text, tokens }
   }
   if (id === 'codex') {
     // JSONL: item.completed events carry the agent's messages, turn.completed the usage
@@ -2398,7 +2445,7 @@ async function finishDelegate($: EngineInterface, j: DelegateJob, code: number |
       ? { text: '', error: why }
       : code === 0
         ? delegateAnswer(j.to, raw)
-        : { text: '', error: `exit ${String(code)}: ${err.trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 300)}` }
+        : { text: '', error: `exit ${String(code)}: ${failedWhy(j.to, raw) ?? err.trim().split(/\r?\n/).slice(-3).join(' | ').slice(0, 300)}` }
   const ok = a.error === undefined
   const label = AGENTS[j.to].label
   const head =
