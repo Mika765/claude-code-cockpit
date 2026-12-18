@@ -1,10 +1,10 @@
-# Delegation: let Claude hand work to OpenCode, Antigravity, Codex or Gemini CLI
+# Delegation: let Claude hand work to OpenCode, Antigravity, Codex, Gemini CLI or Grok Build
 
-Claude's context is precious. Reading fifty files or a long log to answer a short question fills it with material it never needs again. With [OpenCode](opencode.md), [Antigravity](antigravity.md), [Codex](https://github.com/openai/codex) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) installed, Claude can give that work to another agent and read only the answer. Design notes: [ADR-0006](../adr/0006-delegation-detached-processes.md).
+Claude's context is precious. Reading fifty files or a long log to answer a short question fills it with material it never needs again. With [OpenCode](opencode.md), [Antigravity](antigravity.md), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli) or [Grok Build](https://docs.grok.com/build/overview) installed, Claude can give that work to another agent and read only the answer. Design notes: [ADR-0006](../adr/0006-delegation-detached-processes.md).
 
 ## Turn it on
 
-The **Delegation** section appears in the panel when `opencode`, `agy`, `codex` or `gemini` is in `PATH`. It has one toggle per agent:
+The **Delegation** section appears in the panel when `opencode`, `agy`, `codex`, `gemini` or `grok` is in `PATH`. It has one toggle per agent:
 
 - **on**: Claude may delegate **easy, bulky, read-only** work to that agent on its own, such as searching or reading many files, logs or docs, or a summary;
 - **off**: Claude delegates to that agent only when you ask.
@@ -18,7 +18,7 @@ Say it in your own words. Examples:
 - "delegate to OpenCode: find every place we call the payments API and list file:line";
 - "ask Antigravity for a second opinion on this plan";
 - "delegate this to OpenCode with deepseek v4.1". The name is matched against the agent's model list. If it fits several models, Claude shows the candidates and picks one or asks you.
-- "ask Codex with gpt-5.5-codex to review this module" or "Gemini CLI with gemini-3-pro". Codex and Gemini CLI have no model list to match against, so give the exact id.
+- "ask Codex with gpt-5.5-codex to review this module" or "Gemini CLI with gemini-3-pro". Codex and Gemini CLI have no model list to match against, so give the exact id. The same goes for Grok Build ("Grok Build with grok-build"): the output of `grok models` is not documented, so the mod does not match against it.
 - "have OpenCode write the boilerplate for the five new modules". This is **write mode**, see below.
 
 ## What happens
@@ -38,8 +38,22 @@ With `wait: true` Claude waits for the answer in the same call, up to 10 minutes
 | Antigravity | `agy --mode plan` | `--mode accept-edits` |
 | Codex | `codex exec -s read-only --ephemeral` | `-s workspace-write` (writes only in its folder) |
 | Gemini CLI | `gemini --approval-mode plan` | `--approval-mode auto_edit` |
+| Grok Build | `grok --permission-mode dontAsk --allow Read --allow Grep` | adds `--allow Edit` |
 
-None of them auto-approves an action it would have to ask about: headless, it is denied. Cursor's agent is not supported yet: its CLI installs only through a remote script, so the mod does not assume its flags.
+None of them auto-approves an action it would have to ask about: headless, it is denied.
+
+## Grok Build
+
+Grok Build has no plan mode for a headless run, so the mod uses its permission rules. `--permission-mode dontAsk` denies, without asking, every tool that has no allow rule. A read-only task allows `Read` and `Grep`; write mode adds `Edit`. The shell, the web tools and MCP tools are never allowed, so a delegated Grok Build cannot run a command.
+
+- **Sign in first**: `grok login`, or set `XAI_API_KEY`. A run that is not signed in fails, and the result file says why.
+- **The task** is passed as a file the agent is told to read: `grok -p` takes the prompt as its value, and a prompt on stdin is not documented.
+- **The answer** is the run's plain output (`--output-format plain`). The fields of its JSON output are not documented, so the result file shows no token count.
+- **Sessions**: Grok Build saves every headless run as a session (`grok sessions list`); it has no flag to skip that.
+- **Updates**: the run passes `--no-auto-update`, so a delegated task never waits for an update check.
+- **No handover**: the Handover buttons do not list Grok Build. Its docs give no way to open the interactive TUI with a first prompt.
+
+Cursor's CLI is not a separate agent here: its documentation (`cursor.com/docs/cli`) now redirects to Grok Build's, so `grok` is the command to install.
 
 ## OpenCode Go (subscription)
 

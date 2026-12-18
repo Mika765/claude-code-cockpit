@@ -567,7 +567,7 @@ const HELP: { title: string; tone: HelpTone; items: [string, string][] }[] = [
     ['files →', 'off / copy / move: files from Downloads or the temp folder named in a prompt go into the project folder set in ⚙ layout (attachments), the prompt pointing there; files elsewhere stay put'],
   ] },
   { title: 'Delegation', tone: 'violet', items: [
-    ['toggles', 'with OpenCode, Antigravity, Codex or Gemini CLI in PATH: on lets Claude hand off read-only tasks itself; off only when you ask'],
+    ['toggles', 'with OpenCode, Antigravity, Codex, Gemini CLI or Grok Build in PATH: on lets Claude hand off read-only tasks itself; off only when you ask'],
     ['models', 'ask for any model the agent knows ("delegate this to Codex with gpt-5.5-codex"); results in ~/.claude/delegations'],
     ['◈ local', 'models on this PC or the private network (Ollama, LM Studio, vLLM; the localModels option), used through OpenCode: the data stays local'],
   ] },
@@ -1900,8 +1900,12 @@ const AGENTS: Record<AgentId, { label: string; bin: string }> = {
   antigravity: { label: 'Antigravity', bin: 'agy' },
   codex: { label: 'Codex', bin: 'codex' },
   gemini: { label: 'Gemini CLI', bin: 'gemini' },
+  grok: { label: 'Grok Build', bin: 'grok' },
 }
 const AGENT_IDS = Object.keys(AGENTS) as AgentId[]
+// Grok Build takes delegated tasks only: its docs give no way to open the interactive TUI with
+// a first prompt, so a handover cannot start it on the note
+const canHandover = (id: AgentId) => id !== 'grok'
 
 // The agent's executable. On Windows an npm shim (.cmd) is read for the real .exe it starts,
 // so the agent runs in the session's folder with its arguments untouched by cmd.exe
@@ -2115,13 +2119,24 @@ async function registerDelegate($: EngineInterface, installed: AgentId[]) {
 // agy reads it from its workspace (the work folder is added), so no length or quoting limits.
 // read: OpenCode's plan agent, agy --mode plan, Codex's read-only sandbox, Gemini's plan mode.
 // write: OpenCode's build agent, agy --mode accept-edits, Codex's workspace-write sandbox (writes
-// only in its folder), Gemini's auto_edit; none auto-approves what it would have to ask
+// only in its folder), Gemini's auto_edit; none auto-approves what it would have to ask.
+// Grok Build has no headless plan mode: --permission-mode dontAsk denies, without asking, every
+// tool that has no allow rule, so read allows Read and Grep only and write adds Edit (no shell).
+// Its prompt is the value of -p (stdin is not documented), so like agy it reads the task file
 function delegateArgs(id: AgentId, taskFile: string, workDir: string, title: string, write: boolean, model?: string, archived = true): string[] {
   if (id === 'opencode') {
     return ['run', '--agent', write ? 'build' : 'plan', '--format', 'json', ...(archived ? ['--archived'] : []), '--title', `delegate: ${title}`, ...(model !== undefined ? ['-m', model] : [])]
   }
   if (id === 'codex') {
     return ['exec', '--json', '-s', write ? 'workspace-write' : 'read-only', '--skip-git-repo-check', '--ephemeral', ...(model !== undefined ? ['-m', model] : []), '-']
+  }
+  if (id === 'grok') {
+    return [
+      '--no-auto-update', '--output-format', 'plain', '--permission-mode', 'dontAsk', '--allow', 'Read', '--allow', 'Grep',
+      ...(write ? ['--allow', 'Edit'] : []),
+      ...(model !== undefined ? ['-m', model] : []),
+      '-p', `Read the file ${taskFile} and do the task it describes: it is your whole assignment.`,
+    ]
   }
   if (id === 'gemini') {
     return ['-o', 'json', '--approval-mode', write ? 'auto_edit' : 'plan', '--skip-trust', ...(model !== undefined ? ['-m', model] : []), '-p', 'Do the task given above: it is your whole assignment.']
@@ -2149,10 +2164,12 @@ async function opencodeArchived($: EngineInterface, exe: string) {
 const MODEL_LISTS: Partial<Record<AgentId, string[]>> = {}
 const MODEL_LISTS_KEY: Partial<Record<AgentId, string>> = {}
 async function resolveModel($: EngineInterface, id: AgentId, exe: string, wanted: string): Promise<{ model?: string; error?: string }> {
-  // Codex and Gemini have no plain list to match against: the name goes as given (an id like
-  // gpt-5.5-codex or gemini-3-pro), and a wrong one comes back as the run's error
-  if (id === 'codex' || id === 'gemini') {
-    return /^[\w.:/-]{1,80}$/.test(wanted) ? { model: wanted } : { error: `give ${AGENTS[id].label} an exact model id (like ${id === 'codex' ? 'gpt-5.5-codex' : 'gemini-3-pro'}), not "${wanted}"` }
+  // Codex and Gemini have no plain list to match against, and the format of `grok models` is not
+  // documented: the name goes as given (an id like gpt-5.5-codex, gemini-3-pro or grok-build),
+  // and a wrong one comes back as the run's error
+  if (id === 'codex' || id === 'gemini' || id === 'grok') {
+    const eg = id === 'codex' ? 'gpt-5.5-codex' : id === 'gemini' ? 'gemini-3-pro' : 'grok-build'
+    return /^[\w.:/-]{1,80}$/.test(wanted) ? { model: wanted } : { error: `give ${AGENTS[id].label} an exact model id (like ${eg}), not "${wanted}"` }
   }
   // the list is kept for the local providers it was read with: when local servers appear (or go)
   // it is read again, so a list fetched before they were found never hides them
@@ -2293,6 +2310,11 @@ function delegateAnswer(id: AgentId, out: string): { text: string; tokens?: numb
     }
     const text = texts.at(-1) ?? ''
     return text.trim() === '' ? { text: '', error: failed !== '' ? cut(failed, 200) : 'no answer in the output' } : { text, tokens }
+  }
+  if (id === 'grok') {
+    // plain output: stdout is the answer. The fields of its json format are not documented, so
+    // nothing is parsed and no token count is shown
+    return out.trim() === '' ? { text: '', error: 'no answer in the output' } : { text: out.trim() }
   }
   if (id === 'gemini') {
     // one pretty-printed JSON object: response, stats.models.<name>.tokens.total, or error
@@ -2535,7 +2557,7 @@ async function runDelegate($: EngineInterface, input: { to?: string; task?: stri
   }
   const prompt = (write ? DELEGATE_PREAMBLE_WRITE : DELEGATE_PREAMBLE) + task
   await $.fs.write(taskFile, prompt)
-  await $.fs.write(`${base}.in`, id === 'antigravity' ? '' : prompt)
+  await $.fs.write(`${base}.in`, id === 'antigravity' || id === 'grok' ? '' : prompt)
   const job: DelegateJob = {
     id: `${stamp}-${id}`, to: id, title, out, at: now, state: 'run', base, cwd, wait: input.wait === true,
     model, write, repo: space?.repo, head: space?.head,
@@ -5497,7 +5519,7 @@ export const register: Register = (on, options) => {
                   <Button key="ho-tab" plain onPress={() => void startHandover($, 'tab')}>
                     <Text backgroundColor={CHIP_GREEN}><Text color={GREEN}>{' ↗ '}</Text>{'New session '}</Text>
                   </Button>
-                  {agentsHere.map(id => (
+                  {agentsHere.filter(canHandover).map(id => (
                     <Button key={`ho-${id}`} plain onPress={() => void startHandover($, id)}>
                       <Text backgroundColor={CHIP_VIOLET}><Text color={VIOLET}>{' → '}</Text>{`${AGENTS[id].label} `}</Text>
                     </Button>
